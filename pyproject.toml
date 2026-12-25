@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "harbor-ring0"
+version = "0.1.0"
+description = "Official Harbor and Terminal-Bench microVM sandbox provider backed by ring0-sdk with Safe YOLO egress, live RAM forks, and freeze-on-failure crash artifacts."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "ring0.run" }]
+keywords = ["ring0", "harbor", "terminal-bench", "evals", "sandbox", "microvm", "ai-agents"]
+dependencies = ["ring0-sdk>=0.11.0"]
+
+[project.urls]
+Homepage = "https://ring0.run"
+Repository = "https://github.com/ring0run/harbor-ring0"
+Documentation = "https://ring0.run/docs"
+
+[tool.setuptools.packages.find]
+include = ["harbor_ring0*"]
+
+[tool.setuptools.package-data]
+harbor_ring0 = ["py.typed"]
+
+[tool.uv]
+exclude-newer = "7 days"

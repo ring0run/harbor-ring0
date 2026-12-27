@@ -144,6 +144,15 @@ class MockHarborApi:
                         self._send(204)
                         return
                     if method == "POST" and rest == "commands":
+                        if sbx["state"] != "running":
+                            self._send(
+                                502,
+                                {
+                                    "error": "node_rpc_error",
+                                    "message": f"sandbox '{sid}' is not running (state: SANDBOX_STATE_{sbx['state'].upper()})",
+                                },
+                            )
+                            return
                         cmd = str(body.get("cmd", ""))
                         if "FAIL_NOW" in cmd:
                             self._send(
@@ -171,6 +180,15 @@ class MockHarborApi:
                         )
                         return
                     if method == "PUT" and rest == "files":
+                        if sbx["state"] != "running":
+                            self._send(
+                                502,
+                                {
+                                    "error": "node_rpc_error",
+                                    "message": f"sandbox '{sid}' is not running (state: SANDBOX_STATE_{sbx['state'].upper()})",
+                                },
+                            )
+                            return
                         remote = str(body["path"])
                         if "content_base64" in body:
                             data = base64.b64decode(body["content_base64"])
@@ -180,6 +198,15 @@ class MockHarborApi:
                         self._send(200, {"path": remote, "bytes_written": len(data)})
                         return
                     if method == "GET" and rest == "files":
+                        if sbx["state"] != "running":
+                            self._send(
+                                502,
+                                {
+                                    "error": "node_rpc_error",
+                                    "message": f"sandbox '{sid}' is not running (state: SANDBOX_STATE_{sbx['state'].upper()})",
+                                },
+                            )
+                            return
                         qs = urllib.parse.parse_qs(parsed.query)
                         remote = qs.get("path", [""])[0]
                         data = outer.files.get((sid, remote))
@@ -201,6 +228,15 @@ class MockHarborApi:
                             )
                         return
                     if method == "POST" and rest == "checkpoints":
+                        if sbx["state"] != "running":
+                            self._send(
+                                409,
+                                {
+                                    "error": "failed_precondition",
+                                    "message": f"sandbox '{sid}' is not running (state: {sbx['state']})",
+                                },
+                            )
+                            return
                         outer.seq += 1
                         cp_id = f"cp-{outer.seq}"
                         self._send(
@@ -678,6 +714,85 @@ class TestHarborRing0(unittest.TestCase):
         ci_text = (PACKAGE_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("pip install", ci_text)
         self.assertLess(ci_text.index("pip install"), ci_text.index("unittest discover"))
+
+    def test_network_policy_default_outbound_does_not_disable_lockdown(self) -> None:
+        # 1. NetworkPolicy(git_rules=...) with allow_domains must infer outbound="allow", not "open"
+        pol_allow, _ = build_safe_yolo_policy(
+            allow_domains=["api.anthropic.com"],
+            base_policy=NetworkPolicy(
+                git_rules=[GitPushRule(domain="github.com", repo_prefix="acme/")]
+            ),
+        )
+        self.assertEqual(pol_allow.outbound, "allow")
+        self.assertEqual(pol_allow.allow_domains, ["api.anthropic.com"])
+        self.assertEqual(len(pol_allow.git_rules), 1)
+
+        # 2. NetworkPolicy(dlp=...) without allow_domains must fail closed with outbound="deny"
+        pol_deny, _ = build_safe_yolo_policy(
+            base_policy=NetworkPolicy(dlp=EgressDlpPolicy(enabled=True, action="block"))
+        )
+        self.assertEqual(pol_deny.outbound, "deny")
+        self.assertEqual(pol_deny.allow_domains, [])
+
+        # 3. Bare NetworkPolicy() fails closed to "deny" unless outbound="open" is explicitly requested
+        bare_pol, _ = build_safe_yolo_policy(base_policy=NetworkPolicy())
+        self.assertEqual(bare_pol.outbound, "deny")
+
+        explicit_open, _ = build_safe_yolo_policy(outbound="open", base_policy=NetworkPolicy())
+        self.assertEqual(explicit_open.outbound, "open")
+
+        # 4. Mapping with outbound="open" combined with allow_domains without explicit outbound="open" raises ValueError
+        with self.assertRaises(ValueError):
+            build_safe_yolo_policy(
+                allow_domains=["api.anthropic.com"],
+                base_policy={"outbound": "open"},
+            )
+
+        # 5. Explicit outbound="open" with allow_domains is permitted when explicitly requested
+        explicit_open_with_domains, _ = build_safe_yolo_policy(
+            outbound="open",
+            allow_domains=["api.anthropic.com"],
+        )
+        self.assertEqual(explicit_open_with_domains.outbound, "open")
+
+    def test_auto_wake_recovers_from_server_side_idle_hibernation(self) -> None:
+        cfg = Ring0HarborConfig(name="server-idle-hib", freeze_on_failure=False, auto_wake=True)
+        env = Ring0HarborEnvironment(api_url=self.api.base_url, api_key=VALID_KEY, config=cfg)
+        sbx = env.start()
+        try:
+            # Server-side idle hibernation happens out-of-band without updating env._sandbox
+            self.api.sandboxes[sbx.id]["state"] = "hibernated"
+            self.assertEqual(env.sandbox.state, "running")  # type: ignore[union-attr]
+
+            # exec auto-wakes and succeeds
+            res = env.exec("echo recovered")
+            self.assertTrue(res.ok)
+            self.assertEqual(env.sandbox.state, "running")  # type: ignore[union-attr]
+
+            # upload_file auto-wakes after another out-of-band hibernation
+            self.api.sandboxes[sbx.id]["state"] = "hibernated"
+            written = env.upload_file(b"data", "/workspace/hib.txt")
+            self.assertEqual(written, 4)
+            self.assertEqual(env.sandbox.state, "running")  # type: ignore[union-attr]
+
+            # download_file auto-wakes after another out-of-band hibernation
+            self.api.sandboxes[sbx.id]["state"] = "hibernated"
+            raw = env.download_file("/workspace/hib.txt")
+            self.assertEqual(raw, b"data")
+            self.assertEqual(env.sandbox.state, "running")  # type: ignore[union-attr]
+
+            # fork_checkpoint auto-wakes after another out-of-band hibernation
+            self.api.sandboxes[sbx.id]["state"] = "hibernated"
+            forked = env.fork_checkpoint(label="after-hib")
+            self.assertIsNotNone(forked.checkpoint_id)
+            self.assertEqual(env.sandbox.state, "running")  # type: ignore[union-attr]
+
+            # If sandbox is stopped (not hibernated), auto_wake does NOT wake or mask the error
+            self.api.sandboxes[sbx.id]["state"] = "stopped"
+            with self.assertRaises(Ring0Error):
+                env.exec("echo should-fail")
+        finally:
+            env.destroy()
 
 
 if __name__ == "__main__":

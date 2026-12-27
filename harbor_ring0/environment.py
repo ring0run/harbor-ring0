@@ -6,8 +6,9 @@ import asyncio
 import logging
 import pathlib
 import re
+import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence, TypeVar
 
 from ring0_sdk import (
     CredentialRule,
@@ -26,6 +27,17 @@ from ring0_sdk import (
 )
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
+
+
+def _is_not_running_error(exc: Ring0Error) -> bool:
+    """Return True if the server rejected the call pre-execution because the sandbox is not running."""
+    msg = str(exc).lower()
+    if exc.code in ("sandbox_hibernated", "invalid_state", "failed_precondition"):
+        return "not running" in msg or "hibernated" in msg or exc.code == "sandbox_hibernated"
+    if exc.status in (409, 412, 502) or exc.code in ("conflict", "node_rpc_error"):
+        return "is not running" in msg or "hibernated" in msg
+    return False
 
 
 def _sanitize_placeholder_segment(name: str) -> str:
@@ -166,23 +178,35 @@ def build_safe_yolo_policy(
         )
 
     explicit_outbound = (
-        outbound.strip() if isinstance(outbound, str) and outbound.strip() else None
+        outbound.strip().lower() if isinstance(outbound, str) and outbound.strip() else None
     )
     raw_base_outbound = base_dict.get("outbound")
-    base_outbound = (
-        str(raw_base_outbound).strip()
+    base_outbound_raw = (
+        str(raw_base_outbound).strip().lower()
         if raw_base_outbound is not None and str(raw_base_outbound).strip()
         else None
     )
+    # NetworkPolicy.outbound defaults to "open" in ring0_sdk; do not treat that dataclass
+    # default as an explicit unrestricted-egress choice when callers omit outbound.
+    if isinstance(base_policy, NetworkPolicy) and base_outbound_raw == "open":
+        base_outbound = None
+    else:
+        base_outbound = base_outbound_raw
+
     eff_outbound = (
         explicit_outbound
         or base_outbound
         or ("allow" if (domains or credentials) else "deny")
     )
-    if eff_outbound.lower() == "deny" and (domains or credentials):
+    if eff_outbound == "deny" and (domains or credentials):
         raise ValueError(
             "Cannot combine outbound='deny' with allow_domains or vault_secrets; "
             "set outbound='allow' or leave outbound=None to infer 'allow'"
+        )
+    if eff_outbound == "open" and domains and explicit_outbound != "open":
+        raise ValueError(
+            "Cannot combine effective outbound='open' with allow_domains without passing "
+            "outbound='open' explicitly; omit outbound='open' to enforce the allowlist"
         )
 
     eff_inbound = str(base_dict.get("inbound") or inbound)
@@ -296,6 +320,7 @@ class Ring0HarborEnvironment:
         self.config = config or Ring0HarborConfig()
         self._sandbox_id = sandbox_id
         self._sandbox: Sandbox | None = None
+        self._last_activity_monotonic: float | None = None
         self._child_environments: list[Ring0HarborEnvironment] = []
         self._crash_artifacts: list[HarborCrashArtifact] = []
         self._auto_freeze_count = 0
@@ -318,12 +343,43 @@ class Ring0HarborEnvironment:
             raise RuntimeError("Ring0HarborEnvironment has not been started yet; call start() first")
         return sid
 
-    def _ensure_awake(self) -> str:
+    def _ensure_awake(self, *, force_refresh: bool = False) -> str:
         sid = self._require_sandbox_id()
-        if self._sandbox is not None and self._sandbox.state == "hibernated" and self.config.auto_wake:
+        if not self.config.auto_wake:
+            return sid
+        idle_secs = (
+            self._sandbox.idle_hibernate_secs
+            if self._sandbox is not None
+            else self.config.idle_hibernate_secs
+        )
+        possibly_idle = (
+            self._last_activity_monotonic is not None
+            and idle_secs > 0
+            and (time.monotonic() - self._last_activity_monotonic) >= idle_secs
+        )
+        if force_refresh or self._sandbox is None or possibly_idle:
+            self._sandbox = self.client.get_sandbox(sid)
+        if self._sandbox is not None and self._sandbox.state == "hibernated":
             woke = self.client.wake_sandbox(sid)
             self._sandbox = woke.sandbox
         return sid
+
+    def _call_with_auto_wake(self, op: Callable[[str], _T]) -> tuple[str, _T]:
+        sid = self._ensure_awake()
+        try:
+            result = op(sid)
+        except Ring0Error as exc:
+            if not self.config.auto_wake or not _is_not_running_error(exc):
+                raise
+            refreshed = self.client.get_sandbox(sid)
+            self._sandbox = refreshed
+            if refreshed.state != "hibernated":
+                raise
+            woke = self.client.wake_sandbox(sid)
+            self._sandbox = woke.sandbox
+            result = op(sid)
+        self._last_activity_monotonic = time.monotonic()
+        return sid, result
 
     def start(self, *, name: str | None = None, idempotency_key: str | None = None) -> Sandbox:
         """Boot (or attach to) the isolated microVM configured with Safe YOLO egress."""
@@ -335,6 +391,7 @@ class Ring0HarborEnvironment:
             if self.config.auto_wake and sbx.state == "hibernated":
                 sbx = self.client.wake_sandbox(sbx.id).sandbox
             self._sandbox = sbx
+            self._last_activity_monotonic = time.monotonic()
             return sbx
 
         policy, placeholder_env = build_safe_yolo_policy(
@@ -371,6 +428,7 @@ class Ring0HarborEnvironment:
         )
         self._sandbox = sbx
         self._sandbox_id = sbx.id
+        self._last_activity_monotonic = time.monotonic()
         return sbx
 
     def exec(
@@ -386,15 +444,16 @@ class Ring0HarborEnvironment:
         freeze_ttl_hours: int | None = None,
     ) -> HarborExecResult:
         """Run a shell command inside the microVM, optionally freezing a crash artifact on failure."""
-        sid = self._ensure_awake()
-        res = self.client.exec(
-            sid,
-            command,
-            cwd=cwd or self.config.workdir,
-            env=env,
-            timeout_secs=timeout_secs,
-            stdin=stdin,
-            max_output_bytes=max_output_bytes,
+        sid, res = self._call_with_auto_wake(
+            lambda target_sid: self.client.exec(
+                target_sid,
+                command,
+                cwd=cwd or self.config.workdir,
+                env=env,
+                timeout_secs=timeout_secs,
+                stdin=stdin,
+                max_output_bytes=max_output_bytes,
+            )
         )
         should_freeze = (
             self.config.freeze_on_failure if freeze_on_failure is None else freeze_on_failure
@@ -449,13 +508,16 @@ class Ring0HarborEnvironment:
         mode: int | None = None,
     ) -> int:
         """Upload a local file path or raw bytes into the microVM and return bytes written."""
-        sid = self._ensure_awake()
         if isinstance(source, (bytes, bytearray)):
             payload: str | bytes = bytes(source)
         else:
             local = pathlib.Path(source)
             payload = local.read_bytes()
-        result = self.client.write_file(sid, remote_path, payload, mode=mode)
+        _, result = self._call_with_auto_wake(
+            lambda target_sid: self.client.write_file(
+                target_sid, remote_path, payload, mode=mode
+            )
+        )
         return result.bytes_written
 
     def download_file(
@@ -466,8 +528,11 @@ class Ring0HarborEnvironment:
         max_bytes: int | None = None,
     ) -> bytes:
         """Download a file from the microVM as raw bytes, optionally writing it locally."""
-        sid = self._ensure_awake()
-        raw = self.client.read_file(sid, remote_path, max_bytes=max_bytes, raw=True)
+        _, raw = self._call_with_auto_wake(
+            lambda target_sid: self.client.read_file(
+                target_sid, remote_path, max_bytes=max_bytes, raw=True
+            )
+        )
         if local_path is not None:
             dest = pathlib.Path(local_path)
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -484,23 +549,28 @@ class Ring0HarborEnvironment:
         capture_checkpoint: bool = True,
     ) -> HarborCheckpointFork:
         """Capture a semantic RAM+disk checkpoint and fork a live child evaluation environment."""
-        sid = self._ensure_awake()
         checkpoint_id: str | None = None
         if capture_checkpoint and (self.config.rewind_buffer_size > 0 or label is not None):
-            cp = self.client.create_checkpoint(
-                sid,
-                label=label or "harbor-checkpoint",
-                include_ram=(mode == "live_ram_and_disk"),
-                trigger="harbor_eval",
+            sid, cp = self._call_with_auto_wake(
+                lambda target_sid: self.client.create_checkpoint(
+                    target_sid,
+                    label=label or "harbor-checkpoint",
+                    include_ram=(mode == "live_ram_and_disk"),
+                    trigger="harbor_eval",
+                )
             )
             checkpoint_id = cp.checkpoint.id
+        else:
+            sid = self._require_sandbox_id()
 
-        forked = self.client.fork_sandbox(
-            sid,
-            name=fork_name or (f"{self.config.name or sid}-{label or 'fork'}"),
-            mode=mode,
-            network_policy=network_policy,
-            from_checkpoint_id=checkpoint_id,
+        sid, forked = self._call_with_auto_wake(
+            lambda target_sid: self.client.fork_sandbox(
+                target_sid,
+                name=fork_name or (f"{self.config.name or target_sid}-{label or 'fork'}"),
+                mode=mode,
+                network_policy=network_policy,
+                from_checkpoint_id=checkpoint_id,
+            )
         )
         child = Ring0HarborEnvironment(
             client=self.client,
@@ -508,6 +578,7 @@ class Ring0HarborEnvironment:
             sandbox_id=forked.id,
         )
         child._sandbox = forked
+        child._last_activity_monotonic = time.monotonic()
         self._child_environments.append(child)
         return HarborCheckpointFork(
             parent_sandbox_id=sid,
@@ -562,6 +633,7 @@ class Ring0HarborEnvironment:
         sid = self._require_sandbox_id()
         res = self.client.wake_sandbox(sid, reason=reason)
         self._sandbox = res.sandbox
+        self._last_activity_monotonic = time.monotonic()
         return res
 
     def stop(self, *, take_final_snapshot: bool = False) -> StopResult:

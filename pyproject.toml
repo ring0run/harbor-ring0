@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harbor-ring0"
-version = "0.1.0"
+version = "0.2.0"
 description = "Official Harbor and Terminal-Bench microVM sandbox provider backed by ring0-sdk with Safe YOLO egress, live RAM forks, and freeze-on-failure crash artifacts."
 readme = "README.md"
 requires-python = ">=3.10"
